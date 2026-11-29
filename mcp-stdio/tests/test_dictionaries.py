@@ -58,3 +58,16 @@ def _criteria_list(text: str, label: str) -> list[str]:
 def test_criteria_lists_match_the_dictionaries(param, label):
     text = (DATA / "criteria.md").read_text(encoding="utf-8")
     assert set(_criteria_list(text, label)) == set(dictionaries.VALUES[param])
+
+
+def test_tool_descriptions_list_the_dictionary_values():
+    for tool in (server.add_vacancy, server.update_vacancy):
+        doc = tool.__doc__
+        assert "role_level: " in doc and " | AI | " in doc          # values come from dictionaries.json
+        for value in dictionaries.VALUES["status"]:
+            assert value in doc
+
+
+def test_role_level_ai_passes_validation():
+    assert server._validate_dicts(role_level="AI") is None
+    assert server._validate_dicts(role_level="Что-то другое") is not None

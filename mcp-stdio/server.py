@@ -5,13 +5,15 @@ Manages two data files in ../data/:
   vacancies.csv  — UTF-8 BOM, comma-delimited, 12 columns, newest row first
   criteria.md    — free-form markdown with selection criteria
 
-Expose four tools: add_vacancy, list_vacancies, read_criteria, update_vacancy.
+Tools: add_vacancy, list_vacancies, update_vacancy, analyze_pipeline, read_criteria, update_criteria, build_dashboard,
+plus the read-only search_digest_postings and get_vacancy_text (they read data/digest_*.json).
 """
 
 from pathlib import Path
 from datetime import date, datetime, timedelta
 import csv
 import difflib
+import html
 import io
 import re
 import shutil
@@ -22,6 +24,7 @@ from fastmcp import FastMCP
 
 import dashboard
 import dictionaries
+import digests
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
 DATA_DIR = Path(__file__).parent.parent / "data"
@@ -48,6 +51,19 @@ _DICT_MAP = {
     "role_level":           (DICT_LEVEL,  "Уровень роли"),
     "source":               (DICT_SOURCE, "Источник"),
 }
+
+
+def _with_allowed_values(fn):
+    """Append the closed-list values to the tool description. They are read from dictionaries.json,
+    so the chats always see the current list and the values are not copied into the code."""
+    lines = ["", "Allowed values (closed lists; anything else is rejected):"]
+    for param in ("status", "match_score", "employer_type", "language_requirement", "role_level", "source"):
+        lines.append(f"    {param}: " + " | ".join(dictionaries.VALUES[param]))
+    if "AI" in dictionaries.VALUES["role_level"]:
+        lines.append("    role_level «AI» is for every AI role (tracks C and D, e.g. AI adoption / enablement lead, "
+                     "forward deployed), regardless of seniority.")
+    fn.__doc__ = (fn.__doc__ or "").rstrip() + "\n" + "\n".join(lines) + "\n"
+    return fn
 
 
 def _validate_dicts(**kwargs) -> str | None:
@@ -178,11 +194,53 @@ def _edit_criteria(criteria_file: Path, old_text: str, new_text: str, reason: st
     return f"Готово. Резервная копия: {backup}\n\n{diff}"
 
 
+# ── Duplicate detection ────────────────────────────────────────────────────────
+_GENDER_MARK = re.compile(r"\(\s*(?:[mwfdx*]\s*[/|]\s*)+[mwfdx*]\s*\)|\(\s*all genders?\s*\)|\(\s*gn\s*\)", re.I)
+_LEGAL_SUFFIX = {"gmbh", "ag", "se", "bv", "nv", "inc", "ltd", "llc", "kg", "group", "holding"}
+DUPLICATE_PREFIX = "DUPLICATE"
+SIMILAR_POSITION = 0.92  # difflib ratio at which two position titles count as the same vacancy
+
+
+def _company_key(company: str) -> str:
+    """Company name without a trailing «(note)», legal suffixes, case and punctuation."""
+    words = re.sub(r"\W+", " ", html.unescape(company or "").split(" (")[0].lower()).split()
+    return " ".join(w for w in words if w not in _LEGAL_SUFFIX)
+
+
+def _position_key(position: str) -> str:
+    """Position title without gender markers like (m/f/d) or (all genders), case and punctuation."""
+    text = _GENDER_MARK.sub(" ", html.unescape(position or "").lower())
+    return " ".join(re.sub(r"\W+", " ", text).split())
+
+
+def _find_duplicates(rows: list[dict], company: str, position: str, skip: int | None = None) -> list[dict]:
+    """Rows describing the same vacancy: same company and a (nearly) identical position title.
+    Rows already marked as DUPLICATE and the row at index `skip` are ignored."""
+    ckey, pkey = _company_key(company), _position_key(position)
+    if not ckey or not pkey:
+        return []
+    found = []
+    for i, r in enumerate(rows):
+        if i == skip or (r.get("Позиция") or "").startswith(DUPLICATE_PREFIX):
+            continue
+        if _company_key(r.get("Компания", "")) != ckey:
+            continue
+        other = _position_key(r.get("Позиция", ""))
+        if other == pkey or difflib.SequenceMatcher(None, pkey, other).ratio() >= SIMILAR_POSITION:
+            found.append(r)
+    return found
+
+
+def _describe_duplicates(found: list[dict]) -> str:
+    return "\n".join(f"  • {r['Компания']} — {r['Позиция']} (дата: {r['Дата']}, статус: {r['Статус']})" for r in found)
+
+
 # ── MCP server ─────────────────────────────────────────────────────────────────
 mcp = FastMCP("job-match-ai")
 
 
 @mcp.tool()
+@_with_allowed_values
 def add_vacancy(
     date: str,
     company: str,
@@ -196,6 +254,7 @@ def add_vacancy(
     conclusion: str,
     role_level: str = "",
     cv_version: str = "",
+    allow_duplicate: bool = False,
 ) -> str:
     """Add a new job vacancy to the registry.
 
@@ -215,9 +274,15 @@ def add_vacancy(
         conclusion           → Вывод / причина
         role_level           → Уровень роли          (optional, default "")
         cv_version           → Версия CV             (optional, default "")
+        allow_duplicate      → add even if the registry already has the same vacancy
+                               (default False; set it only after the user confirmed)
 
-    All parameters except role_level and cv_version are required.
+    All parameters except role_level, cv_version and allow_duplicate are required.
     Returns an error message listing missing fields without writing anything.
+    If the same company and position (ignoring case and gender markers such as
+    (m/f/d)) are already in the registry, nothing is written: the existing rows
+    are returned, and the status of the existing row should be updated instead
+    with update_vacancy.
     """
     field_values = {
         "Дата": date,
@@ -258,30 +323,65 @@ def add_vacancy(
     }
 
     existing = _read_rows()
+    if not allow_duplicate:
+        dup = _find_duplicates(existing, company, position)
+        if dup:
+            return ("Такая вакансия уже есть в реестре, ничего не добавлено:\n"
+                    f"{_describe_duplicates(dup)}\n"
+                    "Чтобы изменить статус или заметку, используй update_vacancy. "
+                    "Если это действительно другая вакансия, повтори с allow_duplicate=true.")
     _write_rows([new_row] + existing)
     return f"Добавлена вакансия: {company} — {position} ({date})"
+
+
+def _parse_registry_date(value: str) -> date | None:
+    """'27.11.2026' -> date; notes like '~июль 2026' -> None."""
+    try:
+        return datetime.strptime((value or "").strip(), "%d.%m.%Y").date()
+    except ValueError:
+        return None
 
 
 @mcp.tool()
 def list_vacancies(
     status: str = "",
     employer_type: str = "",
+    company: str = "",
+    position: str = "",
+    date_from: str = "",
+    limit: int = 0,
+    brief: bool = False,
+    include_duplicates: bool = False,
 ) -> list[dict]:
     """Return vacancies from the registry, optionally filtered.
 
     Use this tool when the user wants to see, review, or analyse their vacancy
-    history. Both filters are optional and use case-insensitive substring matching.
+    history. All filters are optional and use case-insensitive substring matching
+    (date_from excepted).
 
     Parameters:
         status        — filter by Статус column
-                        (e.g. "Отклонена", "Рассматривается", "Оффер")
+                        (e.g. "Отклонена", "Рассматривается", "Оффер", "к отклику")
         employer_type — filter by Тип работодателя column
                         (e.g. "Inhouse", "агентство", "стартап")
+        company       — substring of the Компания column (e.g. "SAP", "Freudenberg")
+        position      — substring of the Позиция column
+        date_from     — only vacancies dated on or after this day, format DD.MM.YYYY
+                        (rows with an unreadable date such as "~июль 2026" are skipped when it is set)
+        limit         — return at most this many rows (0 = all), newest first as stored
+        brief         — True: leave out the long «Вывод / причина» and return `note_excerpt`
+                        (first 160 characters) and `refs` instead: `job_ids` and `digests`
+                        ({"date": "27.11", "numbers": [7]}) found in the note. Pass them to
+                        get_vacancy_text to read the full text of the posting.
+        include_duplicates — rows marked DUPLICATE are hidden unless this is True.
 
-    Omit both to get the full list.
-    Returns a list of dicts, one per vacancy, with all 12 columns.
+    Without parameters you get the whole registry (without DUPLICATE rows).
+    Returns a list of dicts, one per vacancy, with all 12 columns (brief: without the note,
+    plus `note_excerpt` and `refs`).
     """
     rows = _read_rows()
+    if not include_duplicates:
+        rows = [r for r in rows if not (r.get("Позиция") or "").startswith(DUPLICATE_PREFIX)]
     if status:
         rows = [r for r in rows if status.lower() in r.get("Статус", "").lower()]
     if employer_type:
@@ -289,7 +389,78 @@ def list_vacancies(
             r for r in rows
             if employer_type.lower() in r.get("Тип работодателя", "").lower()
         ]
+    if company:
+        rows = [r for r in rows if company.lower() in r.get("Компания", "").lower()]
+    if position:
+        rows = [r for r in rows if position.lower() in r.get("Позиция", "").lower()]
+    if date_from:
+        start = _parse_registry_date(date_from)
+        if start is None:
+            raise ValueError("date_from must look like 27.11.2026")
+        rows = [r for r in rows if (d := _parse_registry_date(r.get("Дата", ""))) is not None and d >= start]
+    if limit:
+        rows = rows[:limit]
+    if brief:
+        rows = [
+            {**{k: v for k, v in r.items() if k != "Вывод / причина"},
+             "note_excerpt": (r.get("Вывод / причина") or "")[:160],
+             "refs": digests.refs_from_note(r.get("Вывод / причина") or "")}
+            for r in rows
+        ]
     return rows
+
+
+@mcp.tool()
+def search_digest_postings(
+    company: str = "",
+    query: str = "",
+    digest: str = "",
+    bucket: str = "",
+    limit: int = 30,
+) -> list[dict]:
+    """List postings from the vacancy digests (read-only), e.g. all SAP SE postings of the last weeks.
+
+    The digests are the files data/digest_*.json: every alert posting that was triaged, with the
+    reason it was dropped or passed on. Use it to find the text of vacancies that are not (yet) in the registry.
+
+    Parameters:
+        company — substring of the company name (e.g. "SAP", "NTT DATA")
+        query   — substring of the job title (e.g. "Project Manager")
+        digest  — one digest only, as "27.11" (day.month)
+        bucket  — "A" (passed the rules, for analysis), "A2" (closed), "country" (needs a country decision),
+                  "repeat", "lang" (dropped by the language gate), "country_closed", "freelance"
+        limit   — maximum number of postings (default 30, 0 = all)
+
+    Returns id, title, company, location, digest, number, bucket, url, has_text. Postings with has_text
+    can be read with get_vacancy_text(id=...). The same ID in several digests is listed once, newest first.
+    """
+    return digests.search(DATA_DIR, company=company, query=query, digest=digest, bucket=bucket, limit=limit)
+
+
+@mcp.tool()
+def get_vacancy_text(
+    id: str = "",
+    digest: str = "",
+    number: int = 0,
+    company: str = "",
+    position: str = "",
+    max_chars: int = 0,
+) -> dict:
+    """Return the full text of one posting saved in the digests (read-only), for example to compare its
+    requirements with a CV.
+
+    Look it up by one of:
+        id               — the job ID (LinkedIn number, or the id shown by search_digest_postings)
+        digest + number  — e.g. digest="27.11", number=7 (the «Дайджест 27.11 №7» of a registry note)
+        company/position — substrings; if several postings match, a list of candidates is returned instead
+    max_chars — cut the text at this length (0 = whole text).
+
+    Returns id, title, company, location, url, digest, number, bucket, flag, note, also_in, text, truncated.
+    Repeats and postings dropped by the rules have no saved text: the answer then has
+    "error": "text not saved ..." together with `evidence` (the reason, with a quote) or `index_row`.
+    Only postings that went through the digests since late October 2026 are available.
+    """
+    return digests.get_text(DATA_DIR, id=id, digest=digest, number=number, company=company, position=position, max_chars=max_chars)
 
 
 @mcp.tool()
@@ -326,6 +497,7 @@ def update_criteria(old_text: str, new_text: str, reason: str) -> str:
 
 
 @mcp.tool()
+@_with_allowed_values
 def update_vacancy(
     company_search: str,
     position_search: str,
@@ -341,6 +513,7 @@ def update_vacancy(
     match_score: str = "",
     conclusion: str = "",
     cv_version: str = "",
+    date_search: str = "",
 ) -> str:
     """Update fields of an existing vacancy found by company + position.
 
@@ -352,8 +525,18 @@ def update_vacancy(
         company_search  — substring to match against Компания (case-insensitive)
         position_search — substring to match against Позиция  (case-insensitive)
 
+    Optional third search parameter:
+        date_search     — substring to match against Дата, e.g. "04.08". Use it
+                          to pick one of several rows with the same company and
+                          position (a real duplicate).
+
     If the search matches more than one row, returns the list of matches and
-    makes no changes — the user should narrow the search terms.
+    makes no changes — narrow the search terms or add date_search.
+
+    Duplicates: when the registry holds the same vacancy twice, keep the row
+    with the later development and mark the other one by setting position to
+    "DUPLICATE <old position>". Such rows are ignored by the dashboard and by
+    the duplicate check. Never delete rows.
 
     Update parameters (all optional — only non-empty values are applied):
         date, company, position, location, source, employer_type,
@@ -383,12 +566,14 @@ def update_vacancy(
         (i, r) for i, r in enumerate(rows)
         if company_search.lower() in r.get("Компания", "").lower()
         and position_search.lower() in r.get("Позиция", "").lower()
+        and date_search.lower() in r.get("Дата", "").lower()
     ]
 
     if not matches:
         return (
             f"Вакансия не найдена: компания содержит «{company_search}», "
-            f"позиция содержит «{position_search}»."
+            f"позиция содержит «{position_search}»"
+            + (f", дата содержит «{date_search}»." if date_search else ".")
         )
 
     if len(matches) > 1:
@@ -449,6 +634,12 @@ def update_vacancy(
 
     if not changes:
         return "Нечего обновлять: переданные значения совпадают с текущими или не указаны."
+
+    if (company.strip() or position.strip()) and not new_row["Позиция"].startswith(DUPLICATE_PREFIX):
+        dup = _find_duplicates(rows, new_row["Компания"], new_row["Позиция"], skip=idx)
+        if dup:
+            return ("После такого изменения в реестре было бы две одинаковые вакансии, запись не изменена:\n"
+                    f"{_describe_duplicates(dup)}")
 
     rows[idx] = new_row
     _write_rows(rows)
@@ -629,7 +820,7 @@ def _build_dashboard(rows: list[dict], public: bool, out_file: Path) -> str:
     tmp.replace(out_file)
     kind = "публичная" if public else "личная"
     return (f"Готово ({kind} версия): {out_file}\n"
-            f"Вакансий в учёте: {data['meta']['total']}, незакрытых: {len(data['open'])}")
+            f"Вакансий в учёте: {data['meta']['total']}, незакрытых: {sum(1 for v in data['vacancies'] if not v['closed'])}")
 
 
 @mcp.tool()

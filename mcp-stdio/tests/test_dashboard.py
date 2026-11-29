@@ -58,14 +58,33 @@ def test_roles_responded_and_silent():
     assert (lead["total"], lead["responded"], lead["silent"]) == (5, 1, 1)
 
 
-def test_open_rows_private_vs_public():
-    private = dashboard.build_data(ROWS, public=False)["open"]
-    public = dashboard.build_data(ROWS, public=True)["open"]
-    assert len(private) == len(public) == 2  # откликнулся и новая (~дата); дубликат не считается
-    assert private[0]["company"] == "Acme GmbH" and private[0]["note"] == "секретная заметка"
-    assert public[0]["company"] == "Tier A, DE"
-    assert public[0]["position"] == "Team Lead"
-    assert not {"note", "cv"} & set(public[0])
+def test_vacancies_private_vs_public():
+    private = dashboard.build_data(ROWS, public=False)["vacancies"]
+    public = dashboard.build_data(ROWS, public=True)["vacancies"]
+    # every row of the registry is listed; the DUPLICATE row is not
+    assert len(private) == len(public) == len(ROWS) - 1
+    assert any(o["closed"] for o in private) and any(not o["closed"] for o in private)
+    first_open = next(o for o in private if o["company"] == "Acme GmbH")
+    assert first_open["note"] == "секретная заметка"
+    p = next(o for o in public if o["position"] == "Team Lead")
+    assert p["company"] == "Tier A, DE"
+    assert not {"note", "cv"} & set(p)
+
+
+def test_vacancies_sorted_by_date_and_full_company_name():
+    rows = [
+        row(Статус="новая", Дата="30.10.2026"),
+        row(Статус="отказ", Дата="01.12.2026"),
+        row(Статус="интервью", Дата="01.09.2026", Компания="SARIA Food &amp; Pharma (через агентство)"),
+        row(Статус="к отклику", Дата="04.11.2026"),
+        row(Статус="отклонена", Дата="15.10.2026"),
+        row(Статус="новая", Дата="~июль 2026"),
+    ]
+    out = dashboard.build_data(rows, public=False)["vacancies"]
+    assert [o["date"] for o in out] == ["2026-12-01", "2026-11-04", "2026-10-30", "2026-10-15", "2026-09-01", ""]
+    assert [o["closed"] for o in out] == [True, False, False, True, False, False]
+    saria = next(o for o in out if o["status"] == "интервью")
+    assert saria["company"] == "SARIA Food & Pharma (через агентство)"  # whole name, entities decoded
 
 
 def test_country_of():
@@ -91,7 +110,7 @@ def test_private_html_has_details_and_valid_json(tmp_path):
     assert "d3@7.9.0" in text and "sha384-" in text
     payload = re.search(r'id="data">(.*?)</script>', text, re.S).group(1)
     data = json.loads(payload)
-    assert data["open"][0]["note"] == "секретная заметка"
+    assert data["vacancies"][0]["note"] == "секретная заметка"
 
 
 def test_script_end_tag_in_data_is_escaped(tmp_path):
@@ -100,7 +119,7 @@ def test_script_end_tag_in_data_is_escaped(tmp_path):
     text = out.read_text(encoding="utf-8")
     assert text.count("</script>") == 3  # d3, data, code: none from the note
     payload = re.search(r'id="data">(.*?)</script>', text, re.S).group(1)
-    assert json.loads(payload)["open"][0]["note"] == "</script><b>"
+    assert json.loads(payload)["vacancies"][0]["note"] == "</script><b>"
 
 
 def test_empty_registry(tmp_path):

@@ -17,7 +17,8 @@ D3_SRI = "sha384-CjloA8y00+1SDAUkjs099PVfnY2KmDC2BZnws9kh8D/lX1s46w6EPhpXdqMfjK6
 
 APPLIED   = ("откликнулся", "в переписке", "интервью", "отказ", "затухла", "оффер")
 REPLIED   = ("в переписке", "интервью", "отказ", "оффер")
-OPEN      = ("новая", "к отклику", "отложена (язык)", "откликнулся")
+# not-final statuses, in the order the table shows them (top to bottom)
+OPEN      = ("оффер", "интервью", "в переписке", "откликнулся", "к отклику", "новая", "отложена (язык)")
 LEVELS    = dictionaries.VALUES["role_level"]
 LEVEL_LABELS = {"прочее": "Прочее"}
 
@@ -78,10 +79,6 @@ def _level_key(level: str) -> str:
     """Registry level as a LEVELS key, ignoring case; anything unknown counts as 'прочее'."""
     by_lower = {k.lower(): k for k in LEVELS}
     return by_lower.get((level or "").strip().lower(), "прочее")
-
-
-def _short(company: str) -> str:
-    return html.unescape((company or "").split(" (")[0])
 
 
 _DEMO_COMPANIES = ("Nordlicht Systems", "Polderdata", "Kestrel Logistics", "Hanse Retail Group",
@@ -175,8 +172,6 @@ def build_data(rows: list[dict], public: bool) -> dict:
 
     open_rows = []
     for r in rows:
-        if r.get("Статус") not in OPEN:
-            continue
         d = _parse_date(r.get("Дата", ""))
         tier = r.get("Тип работодателя", "")
         country = country_of(r.get("Локация", ""))
@@ -187,6 +182,7 @@ def build_data(rows: list[dict], public: bool) -> dict:
             "lang": r.get("Язык (требование)", ""),
             "level": r.get("Уровень роли", ""),
             "status": r.get("Статус", ""),
+            "closed": r.get("Статус", "") not in OPEN,
             "match": r.get("Оценка матча", ""),
         }
         if public:
@@ -194,18 +190,19 @@ def build_data(rows: list[dict], public: bool) -> dict:
             item["position"] = item["level"] or "—"
             item["location"] = country or "—"
         else:
-            item["company"] = _short(r.get("Компания", ""))
+            item["company"] = html.unescape(r.get("Компания", ""))
             item["position"] = html.unescape(r.get("Позиция", ""))
             item["location"] = r.get("Локация", "")
             item["note"] = r.get("Вывод / причина", "")
             item["cv"] = r.get("Версия CV", "")
         open_rows.append(item)
+    # strictly newest first (no date sorts last); the status is a filter, not a grouping
     open_rows.sort(key=lambda o: o["date"], reverse=True)
 
     return {
         "meta": {"public": public, "total": n, "generated": date.today().strftime("%d.%m.%Y")},
         "funnel": funnel, "status": status, "weekly": weekly,
-        "lang": lang, "roles": roles, "open": open_rows,
+        "lang": lang, "roles": roles, "vacancies": open_rows,
     }
 
 
@@ -215,6 +212,7 @@ def render_html(data: dict) -> str:
     return (_TEMPLATE
             .replace("__D3_URL__", D3_URL)
             .replace("__D3_SRI__", D3_SRI)
+            .replace("__ST_ORDER__", json.dumps(list(OPEN) + ["отказ", "затухла", "отклонена"], ensure_ascii=False))
             .replace("__DATA__", payload))
 
 
@@ -231,7 +229,7 @@ _TEMPLATE = """<!doctype html>
 }
 * { box-sizing:border-box; }
 body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
-main { max-width:1440px; margin:0 auto; padding:24px 16px 48px; }
+main { max-width:none; margin:0 auto; padding:24px 16px 48px; }
 .grid { display:grid; grid-template-columns:1fr; gap:16px; margin-bottom:16px; }
 .grid section { margin-bottom:0; }
 @media (min-width:1000px) { .grid { grid-template-columns:1fr 1fr; } }
@@ -250,13 +248,18 @@ svg .muted, .axis text { fill:var(--muted); }
 .filters { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
 .filters label { font-size:13px; color:var(--muted); }
 select { margin-left:6px; padding:4px 6px; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:6px; }
-.wrap { overflow-x:auto; }
-table { border-collapse:collapse; width:100%; font-size:13px; }
-th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
-th { color:var(--muted); font-weight:600; white-space:nowrap; }
+.wrap { }
+table { border-collapse:collapse; width:100%; table-layout:fixed; font-size:12.5px; line-height:1.35; }
+th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { cursor:pointer; user-select:none; color:var(--muted); font-weight:600; white-space:nowrap; position:sticky; top:0; background:var(--card); box-shadow:0 1px 0 var(--line); }
 td.c-date, td.c-tier, td.c-lang, td.c-match, td.c-status { white-space:nowrap; }
-td.c-company, td.c-position, td.c-location { min-width:110px; max-width:190px; }
-td.c-note { width:100%; min-width:280px; }
+th.c-date { width:48px; } th.c-company { width:230px; } th.c-position { width:290px; } th.c-location { width:170px; }
+th.c-tier { width:44px; } th.c-lang { width:110px; } th.c-level { width:105px; } th.c-status { width:115px; } th.c-match { width:72px; } th.c-cv { width:140px; }
+td { overflow-wrap:anywhere; }
+tr.closed td { opacity:.55; }
+.note { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; }
+.note.c3 { -webkit-line-clamp:3; }
+.note.full { display:block; }
 .empty { color:var(--muted); padding:12px 0; }
 </style>
 </head>
@@ -272,8 +275,8 @@ td.c-note { width:100%; min-width:280px; }
   <section><h2>Язык в отсеве</h2><p class="hint">Требование к языку у вакансий, отсеянных до отклика.</p><div id="lang"></div></section>
   </div>
   <section>
-    <h2>Незакрытые вакансии</h2>
-    <p class="hint">Новые, к отклику, отложенные по языку и ожидающие ответа.</p>
+    <h2>Все вакансии</h2>
+    <p class="hint">Все вакансии реестра, новые сверху. Закрытые (отказ, затухла, отклонена) бледнее. Фильтр «Незакрытые» оставляет интервью, переписку, отклик, «к отклику», «новая», «отложена». Вывод свёрнут до 2 строк: клик раскрывает текст, полный текст в подсказке.</p>
     <div class="filters">
       <label>Статус <select id="f-status"></select></label>
       <label>Неделя <select id="f-week"></select></label>
@@ -350,20 +353,57 @@ function fill(id, values) {
   [ALL, ...values].forEach(v => { const o = document.createElement('option'); o.value = v; o.textContent = v; s.appendChild(o); });
   s.addEventListener('change', renderTable);
 }
-fill('f-status', [...new Set(D.open.map(o => o.status))].sort());
-fill('f-week', [...new Set(D.open.map(o => o.week).filter(Boolean))].sort().reverse());
+const OPEN_ST = 'Незакрытые', ST_ORDER = __ST_ORDER__;
+fill('f-status', [OPEN_ST, ...[...new Set(D.vacancies.map(o => o.status))].sort((a, b) => (ST_ORDER.indexOf(a) + 1 || 99) - (ST_ORDER.indexOf(b) + 1 || 99))]);
+fill('f-week', [...new Set(D.vacancies.map(o => o.week).filter(Boolean))].sort().reverse());
+
+let sortKey = 'date', sortDir = -1;
+const MATCH_RANK = {'сильный': 0, 'хороший': 1, 'средний': 2, 'слабый': 3};
+function sortVal(o, k) {
+  if (k === 'match') return o.match in MATCH_RANK ? MATCH_RANK[o.match] : 99;
+  if (k === 'status') return ST_ORDER.indexOf(o.status) + 1 || 99;
+  return o[k] || '';
+}
+function sortRows(rows) {
+  const idx = new Map(D.vacancies.map((o, i) => [o, i]));
+  return rows.slice().sort((a, b) => {
+    const x = sortVal(a, sortKey), y = sortVal(b, sortKey);
+    if (x === '' && y !== '') return 1;
+    if (y === '' && x !== '') return -1;
+    const c = typeof x === 'number' ? x - y : String(x).localeCompare(String(y), 'ru', {numeric: true, sensitivity: 'base'});
+    return (sortDir * c) || (idx.get(a) - idx.get(b));
+  });
+}
+function setSort(k) {
+  if (sortKey === k) sortDir = -sortDir;
+  else { sortKey = k; sortDir = (k === 'date') ? -1 : 1; }
+  renderTable();
+}
 
 function renderTable() {
   const fs = document.getElementById('f-status').value, fw = document.getElementById('f-week').value;
-  const rows = D.open.filter(o => (fs === ALL || o.status === fs) && (fw === ALL || o.week === fw));
+  const rows = sortRows(D.vacancies.filter(o => (fs === ALL || (fs === OPEN_ST ? !o.closed : o.status === fs)) && (fw === ALL || o.week === fw)));
   const box = document.getElementById('table');
   box.textContent = '';
   if (!rows.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = 'Ничего не найдено'; box.appendChild(p); return; }
   const t = document.createElement('table');
   const hr = t.createTHead().insertRow();
-  COLS.forEach(([, name]) => { const th = document.createElement('th'); th.textContent = name; hr.appendChild(th); });
+  COLS.forEach(([k, name]) => { const th = document.createElement('th'); th.className = 'c-' + k; th.textContent = name + (k === sortKey ? (sortDir > 0 ? ' ▲' : ' ▼') : ''); th.title = 'Сортировать'; th.addEventListener('click', () => setSort(k)); hr.appendChild(th); });
   const tb = t.createTBody();
-  rows.forEach(o => { const tr = tb.insertRow(); COLS.forEach(([k]) => { const td = tr.insertCell(); td.className = 'c-' + k; td.textContent = o[k] || ''; }); });
+  rows.forEach(o => {
+    const tr = tb.insertRow(); if (o.closed) tr.className = 'closed';
+    COLS.forEach(([k]) => {
+      const td = tr.insertCell(); td.className = 'c-' + k;
+      const v = o[k] || '';
+      if (['note', 'company', 'position', 'location', 'cv'].includes(k)) {
+        const d = document.createElement('div'); d.className = k === 'note' ? 'note' : 'note c3'; d.textContent = v; d.title = v;
+        d.addEventListener('click', () => d.classList.toggle('full'));
+        td.appendChild(d);
+      } else if (k === 'date') {
+        td.textContent = v ? v.slice(8, 10) + '.' + v.slice(5, 7) : '';
+      } else { td.textContent = v; }
+    });
+  });
   box.appendChild(t);
 }
 renderTable();

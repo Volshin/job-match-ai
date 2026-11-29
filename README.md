@@ -44,12 +44,29 @@ the current state. The public one is static: it does not depend on the registry.
 | Tool | Description |
 |---|---|
 | `add_vacancy` | Append a new vacancy (inserted at top, newest-first) |
-| `list_vacancies` | List with optional filters by Status and Employer type |
+| `list_vacancies` | List with optional filters: Status, Employer type, company, position, `date_from`, `limit`; `brief=true` shortens the note and adds `refs` (job IDs and digest numbers found in it); DUPLICATE rows are hidden unless `include_duplicates=true` |
+| `search_digest_postings` | Read-only. Postings of the vacancy digests (`data/digest_*.json`) by company, title words, digest date or bucket |
+| `get_vacancy_text` | Read-only. Full text of one digest posting by ID, by digest + number (`Дайджест 27.11 №7`) or by company/position; for repeats and discards returns the reason |
 | `update_vacancy` | Update any fields; find by Company + Position substring |
 | `read_criteria` | Return full contents of criteria.md |
 | `update_criteria` | Replace one unique fragment of criteria.md; backs up the file first, logs the change, returns a diff |
 | `analyze_pipeline` | Funnel stats, status/type/match distributions, activity timeline |
 | `build_dashboard` | Build the HTML dashboard: `public=false` → `data/dashboard.html` (full), `public=true` → `docs/index.html` (demo data) |
+
+## Digest texts
+
+The alert digests (`data/digest_<date>.md`, built with `tools/digest_build.py`) come with
+`data/digest_<date>.json`: every triaged posting with its bucket, the reason (with a quote)
+and, for the ones that passed, the cleaned full text. `search_digest_postings` and
+`get_vacancy_text` read only these JSON files, so a chat that has the MCP server (for example a
+CV chat doing a fit-gap analysis) needs no access to the `data/` folder:
+
+1. `list_vacancies(company="SAP", status="к отклику", brief=true)` — the registry rows with `refs`;
+2. `get_vacancy_text(id=...)` or `get_vacancy_text(digest="27.11", number=7)` — the posting text;
+3. `search_digest_postings(company="SAP")` — postings that are in the digests but not in the registry.
+
+Digests older than the JSON format were converted once with `tools/digest_to_json.py`.
+Texts exist only for postings that went through the digests (since late October 2026).
 
 ## Dashboard
 
