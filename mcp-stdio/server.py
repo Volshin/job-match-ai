@@ -16,7 +16,9 @@ import difflib
 import html
 import io
 import re
+import secrets
 import shutil
+import threading
 
 import sys
 
@@ -25,6 +27,7 @@ from fastmcp import FastMCP
 import dashboard
 import dictionaries
 import digests
+import webedit
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
 DATA_DIR = Path(__file__).parent.parent / "data"
@@ -496,6 +499,22 @@ def update_criteria(old_text: str, new_text: str, reason: str) -> str:
     return _edit_criteria(CRITERIA_FILE, old_text, new_text, reason)
 
 
+_PARAM_TO_COLUMN = {
+    "date": "Дата",
+    "company": "Компания",
+    "position": "Позиция",
+    "location": "Локация",
+    "source": "Источник",
+    "employer_type": "Тип работодателя",
+    "language_requirement": "Язык (требование)",
+    "role_level": "Уровень роли",
+    "status": "Статус",
+    "match_score": "Оценка матча",
+    "conclusion": "Вывод / причина",
+    "cv_version": "Версия CV",
+}
+
+
 @mcp.tool()
 @_with_allowed_values
 def update_vacancy(
@@ -584,36 +603,23 @@ def update_vacancy(
             lines.append(f"  • {r['Компания']} — {r['Позиция']} ({r['Дата']})")
         return "\n".join(lines)
 
-    idx, old_row = matches[0]
+    idx, _ = matches[0]
+    return _update_row(rows, idx, dict(
+        date=date, company=company, position=position, location=location, source=source,
+        employer_type=employer_type, language_requirement=language_requirement, role_level=role_level,
+        status=status, match_score=match_score, conclusion=conclusion, cv_version=cv_version))
 
-    param_to_column = {
-        "date": "Дата",
-        "company": "Компания",
-        "position": "Позиция",
-        "location": "Локация",
-        "source": "Источник",
-        "employer_type": "Тип работодателя",
-        "language_requirement": "Язык (требование)",
-        "role_level": "Уровень роли",
-        "status": "Статус",
-        "match_score": "Оценка матча",
-        "conclusion": "Вывод / причина",
-        "cv_version": "Версия CV",
-    }
-    updates = {
-        "date": date,
-        "company": company,
-        "position": position,
-        "location": location,
-        "source": source,
-        "employer_type": employer_type,
-        "language_requirement": language_requirement,
-        "role_level": role_level,
-        "status": status,
-        "match_score": match_score,
-        "conclusion": conclusion,
-        "cv_version": cv_version,
-    }
+
+def _update_row(rows: list[dict], idx: int, updates: dict) -> str:
+    """Apply the non-empty values of updates (parameter name -> value) to rows[idx], validate against the
+    dictionaries, refuse a change that would create a duplicate, write the file. Shared by update_vacancy
+    and the local dashboard editor, so both follow the same rules."""
+    old_row = rows[idx]
+    updates = {k: updates.get(k, "") for k in _PARAM_TO_COLUMN}
+    param_to_column = _PARAM_TO_COLUMN
+    status, match_score, employer_type = updates["status"], updates["match_score"], updates["employer_type"]
+    language_requirement, role_level, source = updates["language_requirement"], updates["role_level"], updates["source"]
+    company, position = updates["company"], updates["position"]
 
     dict_err = _validate_dicts(
         status=status, match_score=match_score, employer_type=employer_type,
@@ -840,7 +846,38 @@ def build_dashboard(public: bool = False) -> str:
     registry changes.
     """
     out = PUBLIC_DASHBOARD if public else PRIVATE_DASHBOARD
-    return _build_dashboard(_dashboard_rows(public), public, out)
+    msg = _build_dashboard(_dashboard_rows(public), public, out)
+    if not public and _edit_url:
+        msg += f"\nРедактирование статуса и комментария: {_edit_url} (пока открыт Claude Desktop)"
+    return msg
+
+
+# ── Local dashboard editor (served on 127.0.0.1 while this MCP process runs) ──────
+_EDIT_TOKEN = secrets.token_urlsafe(24)
+_EDIT_LOCK = threading.Lock()
+_edit_url: str | None = None
+
+
+def _edit_page() -> str:
+    data = dashboard.build_data(_read_rows(), False)
+    data["meta"]["edit"] = {"token": _EDIT_TOKEN, "statuses": list(dictionaries.VALUES["status"]), "open": list(dashboard.OPEN)}
+    return dashboard.render_html(data)
+
+
+def _edit_row(key: list[str], status: str, conclusion: str) -> tuple[bool, str]:
+    """Change status and/or conclusion of the one row whose date, company and position equal key exactly."""
+    with _EDIT_LOCK:
+        rows = _read_rows()
+        idx = [i for i, r in enumerate(rows) if [r.get("Дата", ""), r.get("Компания", ""), r.get("Позиция", "")] == key]
+        if len(idx) != 1:
+            return False, "Вакансия не найдена" if not idx else f"Найдено {len(idx)} одинаковые строки, уточни через Claude"
+        msg = _update_row(rows, idx[0], {"status": status, "conclusion": conclusion})
+        return msg.startswith(("Обновлена", "Нечего обновлять")), msg
+
+
+def _start_editor() -> None:
+    global _edit_url
+    _edit_url = webedit.start(_edit_page, _edit_row, _EDIT_TOKEN)
 
 
 def _dashboard_rows(public: bool) -> list[dict]:
@@ -853,4 +890,5 @@ if __name__ == "__main__":
         _public = "--public" in sys.argv[2:]
         print(_build_dashboard(_dashboard_rows(_public), _public, PUBLIC_DASHBOARD if _public else PRIVATE_DASHBOARD))
     else:
+        _start_editor()
         mcp.run(transport="stdio")

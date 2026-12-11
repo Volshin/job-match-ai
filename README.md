@@ -73,8 +73,25 @@ Texts exist only for postings that went through the digests (since late October 
 Blocks: funnel, statuses, vacancies per week, language in rejections,
 response rate by role level, and a filterable table of open vacancies.
 
+Roles of the AI level (track D) are shown in bold with a bar on the left, and
+the "Highlight only AI" checkbox dims everything else.
+
 The public version is built from generated demo data, not from the registry:
 the real search never leaves the machine. The page says so in its subtitle.
+
+### Editing status and comment
+
+While Claude Desktop is running, the MCP server also serves the personal
+dashboard at `http://127.0.0.1:8765/`. On that page (not on the
+`data/dashboard.html` file opened from disk) the status is a dropdown and the
+comment is click-to-edit. Saving goes through the same validation as
+`update_vacancy`, so the dictionaries still apply; only status and comment can
+be changed, and an empty comment is refused. Charts refresh after a reload.
+
+The editor listens on the loopback address only and checks the Host and Origin
+headers, requires a JSON body and a one-time token that is embedded in the page
+the server itself delivers. If the port is busy (a second MCP process), that
+process simply does not serve the editor.
 
 ```bash
 # the personal dashboard refreshes itself; to rebuild it by hand,
@@ -163,6 +180,7 @@ MatchJobAIExt9/
 ├── mcp-stdio/          # v2 — active
 │   ├── server.py       # MCP tools
 │   ├── dashboard.py    # dashboard builder
+│   ├── webedit.py      # local dashboard editor (127.0.0.1:8765)
 │   ├── dictionaries.json  # allowed values of the classifier columns
 │   ├── tests/
 │   ├── pyproject.toml

@@ -20,6 +20,7 @@ REPLIED   = ("в переписке", "интервью", "отказ", "офф�
 # not-final statuses, in the order the table shows them (top to bottom)
 OPEN      = ("оффер", "интервью", "в переписке", "откликнулся", "к отклику", "новая", "отложена (язык)")
 LEVELS    = dictionaries.VALUES["role_level"]
+AI_LEVEL  = "AI"        # highlighted in the table; tests/test_editor.py checks it is still in dictionaries.json
 LEVEL_LABELS = {"прочее": "Прочее"}
 
 STATUS_LABELS = {
@@ -184,6 +185,7 @@ def build_data(rows: list[dict], public: bool) -> dict:
             "status": r.get("Статус", ""),
             "closed": r.get("Статус", "") not in OPEN,
             "match": r.get("Оценка матча", ""),
+            "ai": r.get("Уровень роли", "") == AI_LEVEL,
         }
         if public:
             item["company"] = f"Tier {tier}" + (f", {country}" if country else "")
@@ -195,6 +197,7 @@ def build_data(rows: list[dict], public: bool) -> dict:
             item["location"] = r.get("Локация", "")
             item["note"] = r.get("Вывод / причина", "")
             item["cv"] = r.get("Версия CV", "")
+            item["key"] = [r.get("Дата", ""), r.get("Компания", ""), r.get("Позиция", "")]   # exact row id for the local editor
         open_rows.append(item)
     # strictly newest first (no date sorts last); the status is a filter, not a grouping
     open_rows.sort(key=lambda o: o["date"], reverse=True)
@@ -257,6 +260,15 @@ th.c-date { width:48px; } th.c-company { width:230px; } th.c-position { width:29
 th.c-tier { width:44px; } th.c-lang { width:110px; } th.c-level { width:105px; } th.c-status { width:115px; } th.c-match { width:72px; } th.c-cv { width:140px; }
 td { overflow-wrap:anywhere; }
 tr.closed td { opacity:.55; }
+tr.ai td:first-child { box-shadow:inset 4px 0 0 var(--bar); }
+tr.ai td.c-position, tr.ai td.c-company { font-weight:700; }
+tr.dim td { opacity:.3; }
+.filters label.chk { color:var(--fg); cursor:pointer; }
+td select { margin:0; max-width:100%; font-size:12px; }
+.note.edit { cursor:text; }
+textarea.ed { width:100%; box-sizing:border-box; min-height:64px; font:inherit; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px; }
+.edbtn { margin:4px 6px 0 0; padding:2px 8px; font-size:12px; }
+#toast { position:fixed; right:16px; bottom:16px; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 12px; font-size:13px; display:none; }
 .note { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; }
 .note.c3 { -webkit-line-clamp:3; }
 .note.full { display:block; }
@@ -280,8 +292,10 @@ tr.closed td { opacity:.55; }
     <div class="filters">
       <label>Статус <select id="f-status"></select></label>
       <label>Неделя <select id="f-week"></select></label>
+      <label class="chk"><input type="checkbox" id="f-ai"> Подсветить только AI</label>
     </div>
     <div class="wrap" id="table"></div>
+    <div id="toast"></div>
   </section>
 </main>
 <script src="__D3_URL__" integrity="__D3_SRI__" crossorigin="anonymous"></script>
@@ -355,6 +369,7 @@ function fill(id, values) {
 }
 const OPEN_ST = 'Незакрытые', ST_ORDER = __ST_ORDER__;
 fill('f-status', [OPEN_ST, ...[...new Set(D.vacancies.map(o => o.status))].sort((a, b) => (ST_ORDER.indexOf(a) + 1 || 99) - (ST_ORDER.indexOf(b) + 1 || 99))]);
+document.getElementById('f-ai').addEventListener('change', renderTable);
 fill('f-week', [...new Set(D.vacancies.map(o => o.week).filter(Boolean))].sort().reverse());
 
 let sortKey = 'date', sortDir = -1;
@@ -380,9 +395,43 @@ function setSort(k) {
   renderTable();
 }
 
+// ---- local editor (only when the page is served by the MCP server on 127.0.0.1)
+const EDIT = D.meta.edit || null;
+function toast(t) { const e = document.getElementById('toast'); e.textContent = t; e.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(() => e.style.display = 'none', 4000); }
+async function save(o, patch) {
+  try {
+    const r = await fetch('/api/update', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: EDIT.token, key: o.key, ...patch})});
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.msg);
+    if (patch.status) { o.status = patch.status; o.closed = !EDIT.open.includes(patch.status); }
+    if (patch.conclusion) o.note = patch.conclusion;
+    toast('Сохранено в реестре. Графики обновятся после перезагрузки страницы.');
+  } catch (e) { toast('Не сохранено: ' + e.message); }
+  renderTable();
+}
+function statusSelect(o) {
+  const s = document.createElement('select');
+  [...new Set([o.status, ...EDIT.statuses])].forEach(v => { const op = document.createElement('option'); op.value = v; op.textContent = v; if (v === o.status) op.selected = true; s.appendChild(op); });
+  s.addEventListener('change', () => save(o, {status: s.value}));
+  return s;
+}
+function noteEditor(o) {
+  const d = document.createElement('div'); d.className = 'note c3 edit'; d.textContent = o.note || '(пусто, нажми, чтобы написать)'; d.title = 'Нажми, чтобы изменить';
+  d.addEventListener('click', () => {
+    const box = document.createElement('div'), ta = document.createElement('textarea'); ta.className = 'ed'; ta.value = o.note || '';
+    const ok = document.createElement('button'); ok.className = 'edbtn'; ok.textContent = 'Сохранить';
+    const no = document.createElement('button'); no.className = 'edbtn'; no.textContent = 'Отмена';
+    ok.addEventListener('click', () => { const v = ta.value.trim(); if (!v) { toast('Пустой комментарий не сохраняется'); return; } save(o, {conclusion: v}); });
+    no.addEventListener('click', renderTable);
+    box.append(ta, ok, no); d.replaceWith(box); ta.focus();
+  }, {once: true});
+  return d;
+}
+
 function renderTable() {
   const fs = document.getElementById('f-status').value, fw = document.getElementById('f-week').value;
   const rows = sortRows(D.vacancies.filter(o => (fs === ALL || (fs === OPEN_ST ? !o.closed : o.status === fs)) && (fw === ALL || o.week === fw)));
+  const onlyAi = document.getElementById('f-ai').checked;
   const box = document.getElementById('table');
   box.textContent = '';
   if (!rows.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = 'Ничего не найдено'; box.appendChild(p); return; }
@@ -391,11 +440,15 @@ function renderTable() {
   COLS.forEach(([k, name]) => { const th = document.createElement('th'); th.className = 'c-' + k; th.textContent = name + (k === sortKey ? (sortDir > 0 ? ' ▲' : ' ▼') : ''); th.title = 'Сортировать'; th.addEventListener('click', () => setSort(k)); hr.appendChild(th); });
   const tb = t.createTBody();
   rows.forEach(o => {
-    const tr = tb.insertRow(); if (o.closed) tr.className = 'closed';
+    const tr = tb.insertRow(); tr.className = [o.closed ? 'closed' : '', o.ai ? 'ai' : '', onlyAi && !o.ai ? 'dim' : ''].join(' ').trim();
     COLS.forEach(([k]) => {
       const td = tr.insertCell(); td.className = 'c-' + k;
       const v = o[k] || '';
-      if (['note', 'company', 'position', 'location', 'cv'].includes(k)) {
+      if (EDIT && k === 'status' && o.key) {
+        td.appendChild(statusSelect(o));
+      } else if (EDIT && k === 'note' && o.key) {
+        td.appendChild(noteEditor(o));
+      } else if (['note', 'company', 'position', 'location', 'cv'].includes(k)) {
         const d = document.createElement('div'); d.className = k === 'note' ? 'note' : 'note c3'; d.textContent = v; d.title = v;
         d.addEventListener('click', () => d.classList.toggle('full'));
         td.appendChild(d);
